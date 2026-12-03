@@ -4,24 +4,24 @@
 #
 #   make -C external/libcorm/tests
 #
-# Links against the system-installed libcorm.so/libqsys.so (the same ones
+# Links against the system-installed libcorm.so/libstele.so (the same ones
 # libjoint.so/libsepal.so were built against -- one loaded copy of each,
 # avoids duplicate global-registry state at runtime) and this repo's
 # ttypt/corm.h (byte-identical to the installed copies).
 
-JOINT_DIR := $(HOME)/libjoint
-SEPAL_DIR := $(HOME)/libsepal
+JOINT_DIR ?= ../../libjoint
+SEPAL_DIR ?= ../../libsepal
 CORM_INC  := ../include
 
 CFLAGS  := -Wall -Wextra -Wpedantic -g \
            -I$(CORM_INC) -I$(JOINT_DIR)/include -I$(SEPAL_DIR)/include
 LDFLAGS :=
-LDLIBS  := -ljoint -lsepal -lcorm -lqsys
+LDLIBS  := -ljoint -lsepal -lcorm -lstele
 
 all: fixture_id_join
 
 fixture_id_join: fixture_id_join.c
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ fixture_id_join.c $(LDFLAGS) $(LDLIBS)
 
 test: fixture_id_join
 	./fixture_id_join

@@ -7,7 +7,7 @@
  * - 1-byte VarTag packing (field ID 5-bit, type tag 3-bit)
  * - Delta-compressed sorted citation arrays
  * - 16-byte raw UUID compression
- * - Self-contained, robust JSON parser and serializer with zero external dependencies
+ * - JSON parsing and serialization via <ttypt/stl_json.h>
  */
 
 #include <stdio.h>
@@ -16,6 +16,10 @@
 #include <stdint.h>
 #include <ctype.h>
 #include <time.h>
+#if defined(_WIN32) && !defined(timegm)
+#define timegm _mkgmtime
+#endif
+#include <ttypt/stl_json.h>
 #include "ttypt/corm.h"
 
 /* --- LEB128 Varint Helpers --- */
@@ -186,271 +190,25 @@ static const char *htok_field_name_by_id(uint8_t id) {
 	return NULL;
 }
 
-/* --- Minimal JSON DOM Parser --- */
+/* --- stl_json Lookup Helpers --- */
 
-typedef enum {
-	J_NULL,
-	J_BOOL,
-	J_NUM,
-	J_STR,
-	J_ARR,
-	J_OBJ
-} jtype_t;
-
-typedef struct jval_s jval_t;
-
-typedef struct {
-	char *k;
-	jval_t *v;
-} jmember_t;
-
-struct jval_s {
-	jtype_t type;
-	union {
-		int b;
-		double n;
-		char *s;
-		struct { jval_t **items; size_t count; size_t cap; } arr;
-		struct { jmember_t *m; size_t count; size_t cap; } obj;
-	} u;
-};
-
-static void jval_free(jval_t *v) {
-	if (!v) return;
-	if (v->type == J_STR) {
-		free(v->u.s);
-	} else if (v->type == J_ARR) {
-		for (size_t i = 0; i < v->u.arr.count; i++) jval_free(v->u.arr.items[i]);
-		free(v->u.arr.items);
-	} else if (v->type == J_OBJ) {
-		for (size_t i = 0; i < v->u.obj.count; i++) {
-			free(v->u.obj.m[i].k);
-			jval_free(v->u.obj.m[i].v);
-		}
-		free(v->u.obj.m);
-	}
-	free(v);
+static const char *json_find_str(const stl_json_t *obj, const char *key) {
+	return stl_json_obj_get_str(obj, key);
 }
 
-static void skip_ws(const char **p) {
-	while (**p && ((unsigned char)**p <= ' ' || **p == '\r' || **p == '\n' || **p == '\t')) (*p)++;
+static double json_find_num(const stl_json_t *obj, const char *key, double def) {
+	stl_json_t *v = stl_json_obj_get(obj, key);
+	if (v && (v->type == STL_JSON_INT || v->type == STL_JSON_DOUBLE))
+		return stl_json_get_double(v);
+	return def;
 }
 
-static char *parse_str(const char **p) {
-	if (**p != '"') return NULL;
-	(*p)++;
-	htok_buf_t b;
-	htok_buf_init(&b);
-
-	while (**p && **p != '"') {
-		if (**p == '\\') {
-			(*p)++;
-			if (!**p) break;
-			char c = **p;
-			if (c == '"' || c == '\\' || c == '/') htok_buf_append_byte(&b, (uint8_t)c);
-			else if (c == 'b') htok_buf_append_byte(&b, '\b');
-			else if (c == 'f') htok_buf_append_byte(&b, '\f');
-			else if (c == 'n') htok_buf_append_byte(&b, '\n');
-			else if (c == 'r') htok_buf_append_byte(&b, '\r');
-			else if (c == 't') htok_buf_append_byte(&b, '\t');
-			else if (c == 'u') {
-				/* 4-digit hex escape */
-				unsigned int codepoint = 0;
-				for (int i = 0; i < 4 && (*p)[1]; i++) {
-					(*p)++;
-					char hc = **p;
-					int hv = (hc >= '0' && hc <= '9') ? hc - '0' :
-					         (hc >= 'a' && hc <= 'f') ? hc - 'a' + 10 :
-					         (hc >= 'A' && hc <= 'F') ? hc - 'A' + 10 : 0;
-					codepoint = (codepoint << 4) | hv;
-				}
-				if (codepoint <= 0x7F) {
-					htok_buf_append_byte(&b, (uint8_t)codepoint);
-				} else if (codepoint <= 0x7FF) {
-					htok_buf_append_byte(&b, (uint8_t)(0xC0 | (codepoint >> 6)));
-					htok_buf_append_byte(&b, (uint8_t)(0x80 | (codepoint & 0x3F)));
-				} else {
-					htok_buf_append_byte(&b, (uint8_t)(0xE0 | (codepoint >> 12)));
-					htok_buf_append_byte(&b, (uint8_t)(0x80 | ((codepoint >> 6) & 0x3F)));
-					htok_buf_append_byte(&b, (uint8_t)(0x80 | (codepoint & 0x3F)));
-				}
-			} else {
-				htok_buf_append_byte(&b, (uint8_t)c);
-			}
-			(*p)++;
-		} else {
-			htok_buf_append_byte(&b, (uint8_t)**p);
-			(*p)++;
-		}
-	}
-	if (**p == '"') (*p)++;
-	htok_buf_append_byte(&b, 0);
-	return (char *)b.data;
+static int json_find_bool(const stl_json_t *obj, const char *key, int def) {
+	stl_json_t *v = stl_json_obj_get(obj, key);
+	return (v && v->type == STL_JSON_BOOL) ? (v->u.b ? 1 : 0) : def;
 }
 
-static jval_t *parse_val(const char **p);
-
-static jval_t *parse_arr(const char **p) {
-	if (**p != '[') return NULL;
-	(*p)++;
-	jval_t *v = calloc(1, sizeof(jval_t));
-	if (!v) return NULL;
-	v->type = J_ARR;
-
-	skip_ws(p);
-	if (**p == ']') {
-		(*p)++;
-		return v;
-	}
-
-	while (**p) {
-		skip_ws(p);
-		jval_t *item = parse_val(p);
-		if (!item) break;
-		if (v->u.arr.count >= v->u.arr.cap) {
-			size_t ncap = v->u.arr.cap ? v->u.arr.cap * 2 : 8;
-			jval_t **nitems = realloc(v->u.arr.items, ncap * sizeof(jval_t *));
-			if (!nitems) { jval_free(item); break; }
-			v->u.arr.items = nitems;
-			v->u.arr.cap = ncap;
-		}
-		v->u.arr.items[v->u.arr.count++] = item;
-		skip_ws(p);
-		if (**p == ',') {
-			(*p)++;
-		} else if (**p == ']') {
-			(*p)++;
-			break;
-		} else {
-			break;
-		}
-	}
-	return v;
-}
-
-static jval_t *parse_obj(const char **p) {
-	if (**p != '{') return NULL;
-	(*p)++;
-	jval_t *v = calloc(1, sizeof(jval_t));
-	if (!v) return NULL;
-	v->type = J_OBJ;
-
-	skip_ws(p);
-	if (**p == '}') {
-		(*p)++;
-		return v;
-	}
-
-	while (**p) {
-		skip_ws(p);
-		if (**p != '"') break;
-		char *key = parse_str(p);
-		if (!key) break;
-		skip_ws(p);
-		if (**p != ':') { free(key); break; }
-		(*p)++;
-		skip_ws(p);
-		jval_t *val = parse_val(p);
-		if (!val) { free(key); break; }
-
-		if (v->u.obj.count >= v->u.obj.cap) {
-			size_t ncap = v->u.obj.cap ? v->u.obj.cap * 2 : 8;
-			jmember_t *nm = realloc(v->u.obj.m, ncap * sizeof(jmember_t));
-			if (!nm) { free(key); jval_free(val); break; }
-			v->u.obj.m = nm;
-			v->u.obj.cap = ncap;
-		}
-		v->u.obj.m[v->u.obj.count].k = key;
-		v->u.obj.m[v->u.obj.count].v = val;
-		v->u.obj.count++;
-
-		skip_ws(p);
-		if (**p == ',') {
-			(*p)++;
-		} else if (**p == '}') {
-			(*p)++;
-			break;
-		} else {
-			break;
-		}
-	}
-	return v;
-}
-
-static jval_t *parse_val(const char **p) {
-	skip_ws(p);
-	if (!**p) return NULL;
-
-	if (**p == '"') {
-		char *s = parse_str(p);
-		if (!s) return NULL;
-		jval_t *v = calloc(1, sizeof(jval_t));
-		if (!v) { free(s); return NULL; }
-		v->type = J_STR;
-		v->u.s = s;
-		return v;
-	}
-	if (**p == '[') return parse_arr(p);
-	if (**p == '{') return parse_obj(p);
-	if (!strncmp(*p, "true", 4)) {
-		*p += 4;
-		jval_t *v = calloc(1, sizeof(jval_t));
-		if (!v) return NULL;
-		v->type = J_BOOL; v->u.b = 1;
-		return v;
-	}
-	if (!strncmp(*p, "false", 5)) {
-		*p += 5;
-		jval_t *v = calloc(1, sizeof(jval_t));
-		if (!v) return NULL;
-		v->type = J_BOOL; v->u.b = 0;
-		return v;
-	}
-	if (!strncmp(*p, "null", 4)) {
-		*p += 4;
-		jval_t *v = calloc(1, sizeof(jval_t));
-		if (!v) return NULL;
-		v->type = J_NULL;
-		return v;
-	}
-	if (**p == '-' || isdigit((unsigned char)**p)) {
-		char *end = NULL;
-		double n = strtod(*p, &end);
-		if (end && end != *p) {
-			*p = end;
-			jval_t *v = calloc(1, sizeof(jval_t));
-			if (!v) return NULL;
-			v->type = J_NUM; v->u.n = n;
-			return v;
-		}
-	}
-	return NULL;
-}
-
-static jval_t *json_find(const jval_t *obj, const char *key) {
-	if (!obj || obj->type != J_OBJ) return NULL;
-	for (size_t i = 0; i < obj->u.obj.count; i++) {
-		if (!strcmp(obj->u.obj.m[i].k, key)) return obj->u.obj.m[i].v;
-	}
-	return NULL;
-}
-
-static const char *json_find_str(const jval_t *obj, const char *key) {
-	jval_t *v = json_find(obj, key);
-	return (v && v->type == J_STR) ? v->u.s : NULL;
-}
-
-static double json_find_num(const jval_t *obj, const char *key, double def) {
-	jval_t *v = json_find(obj, key);
-	return (v && v->type == J_NUM) ? v->u.n : def;
-}
-
-static int json_find_bool(const jval_t *obj, const char *key, int def) {
-	jval_t *v = json_find(obj, key);
-	return (v && v->type == J_BOOL) ? v->u.b : def;
-}
-
-/* --- JSON String Serialization Helper --- */
+/* --- Plain UTF-8 String Builder (for newline-joined HTOK fields) --- */
 
 typedef struct {
 	char *data;
@@ -488,28 +246,6 @@ static int strbuf_append(strbuf_t *sb, const char *s, size_t len) {
 
 static int strbuf_puts(strbuf_t *sb, const char *s) {
 	return strbuf_append(sb, s, strlen(s));
-}
-
-static int strbuf_put_json_str(strbuf_t *sb, const char *s) {
-	if (!strbuf_append(sb, "\"", 1)) return 0;
-	for (const char *p = s; *p; p++) {
-		unsigned char c = (unsigned char)*p;
-		if (c == '"') { if (!strbuf_puts(sb, "\\\"")) return 0; }
-		else if (c == '\\') { if (!strbuf_puts(sb, "\\\\")) return 0; }
-		else if (c == '\b') { if (!strbuf_puts(sb, "\\b")) return 0; }
-		else if (c == '\f') { if (!strbuf_puts(sb, "\\f")) return 0; }
-		else if (c == '\n') { if (!strbuf_puts(sb, "\\n")) return 0; }
-		else if (c == '\r') { if (!strbuf_puts(sb, "\\r")) return 0; }
-		else if (c == '\t') { if (!strbuf_puts(sb, "\\t")) return 0; }
-		else if (c < 0x20) {
-			char esc[8];
-			snprintf(esc, sizeof(esc), "\\u%04x", c);
-			if (!strbuf_puts(sb, esc)) return 0;
-		} else {
-			if (!strbuf_append(sb, (const char *)p, 1)) return 0;
-		}
-	}
-	return strbuf_append(sb, "\"", 1);
 }
 
 /* --- Field Entry for Packing --- */
@@ -551,10 +287,9 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 	if (!json_str || !out_bytes || !out_len) return -1;
 	if (json_len == 0) json_len = strlen(json_str);
 
-	const char *cursor = json_str;
-	jval_t *root = parse_val(&cursor);
-	if (!root || root->type != J_OBJ) {
-		jval_free(root);
+	stl_json_t *root = stl_json_parse_len(json_str, json_len);
+	if (!root || root->type != STL_JSON_OBJECT) {
+		stl_json_free(root);
 		return -2;
 	}
 
@@ -644,16 +379,19 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 	if (is_anchor || standing) flags |= CORM_HTOK_FLAG_IS_ANCHOR;
 
 	/* Evidence array */
-	jval_t *e_val = json_find(root, "evidence");
-	if (!e_val) e_val = json_find(root, "e");
+	stl_json_t *e_val = stl_json_obj_get(root, "evidence");
+	if (!e_val) e_val = stl_json_obj_get(root, "e");
 	uint64_t *ev_arr = NULL;
 	size_t ev_count = 0;
-	if (e_val && e_val->type == J_ARR && e_val->u.arr.count > 0) {
-		ev_arr = malloc(e_val->u.arr.count * sizeof(uint64_t));
+	if (e_val && e_val->type == STL_JSON_ARRAY && stl_json_arr_len(e_val) > 0) {
+		size_t n = stl_json_arr_len(e_val);
+		ev_arr = malloc(n * sizeof(uint64_t));
 		if (ev_arr) {
-			for (size_t i = 0; i < e_val->u.arr.count; i++) {
-				if (e_val->u.arr.items[i]->type == J_NUM && e_val->u.arr.items[i]->u.n > 0) {
-					ev_arr[ev_count++] = (uint64_t)e_val->u.arr.items[i]->u.n;
+			for (size_t i = 0; i < n; i++) {
+				stl_json_t *it = stl_json_arr_get(e_val, i);
+				if (it && (it->type == STL_JSON_INT || it->type == STL_JSON_DOUBLE)) {
+					double v = stl_json_get_double(it);
+					if (v > 0) ev_arr[ev_count++] = (uint64_t)stl_json_get_int64(it);
 				}
 			}
 			if (ev_count > 0) {
@@ -673,12 +411,14 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 	#define ADD_FIELD_STR(fname, sval) add_field_str(fields, &field_count, fname, sval)
 
 	#define ADD_FIELD_ARR(fname, jarr) do { \
-		if (jarr && jarr->type == J_ARR && jarr->u.arr.count > 0 && field_count < 64) { \
+		if ((jarr) && (jarr)->type == STL_JSON_ARRAY && stl_json_arr_len(jarr) > 0 && field_count < 64) { \
 			strbuf_t sb; strbuf_init(&sb); \
-			for (size_t ai = 0; ai < jarr->u.arr.count; ai++) { \
-				if (jarr->u.arr.items[ai]->type == J_STR) { \
+			size_t an = stl_json_arr_len(jarr); \
+			for (size_t ai = 0; ai < an; ai++) { \
+				const char *s = stl_json_get_str(stl_json_arr_get((jarr), ai)); \
+				if (s) { \
 					if (ai > 0) strbuf_append(&sb, "\n", 1); \
-					strbuf_puts(&sb, jarr->u.arr.items[ai]->u.s); \
+					strbuf_puts(&sb, s); \
 				} \
 			} \
 			if (sb.len > 0) { \
@@ -696,8 +436,8 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 	if (!summary) summary = json_find_str(root, "s");
 	if (!summary) summary = json_find_str(root, "text");
 
-	jval_t *ep = json_find(root, "episode");
-	if (!ep) ep = json_find(root, "ep");
+	stl_json_t *ep = stl_json_obj_get(root, "episode");
+	if (!ep) ep = stl_json_obj_get(root, "ep");
 
 	if (!summary && ep) {
 		summary = json_find_str(ep, "problem");
@@ -712,14 +452,14 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 	}
 
 	/* Tags */
-	jval_t *tags = json_find(root, "tags");
-	if (!tags) tags = json_find(root, "g");
+	stl_json_t *tags = stl_json_obj_get(root, "tags");
+	if (!tags) tags = stl_json_obj_get(root, "g");
 	ADD_FIELD_ARR("tags", tags);
 
 	/* Context */
-	jval_t *ctx = json_find(root, "context");
-	if (!ctx) ctx = json_find(root, "x");
-	if (ctx && ctx->type == J_OBJ) {
+	stl_json_t *ctx = stl_json_obj_get(root, "context");
+	if (!ctx) ctx = stl_json_obj_get(root, "x");
+	if (ctx && ctx->type == STL_JSON_OBJECT) {
 		const char *cp = json_find_str(ctx, "project");
 		if (!cp) cp = json_find_str(ctx, "p");
 		ADD_FIELD_STR("ctx_proj", cp);
@@ -740,15 +480,15 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 		if (!csub) csub = json_find_str(ctx, "sub");
 		ADD_FIELD_STR("ctx_subj", csub);
 
-		jval_t *cgd = json_find(ctx, "grid");
-		if (!cgd) cgd = json_find(ctx, "gd");
-		if (cgd && cgd->type == J_OBJ) {
+		stl_json_t *cgd = stl_json_obj_get(ctx, "grid");
+		if (!cgd) cgd = stl_json_obj_get(ctx, "gd");
+		if (cgd && cgd->type == STL_JSON_OBJECT) {
 			double gx = json_find_num(cgd, "x", 0);
 			double gy = json_find_num(cgd, "y", 0);
 			char gbuf[64];
-			jval_t *gz = json_find(cgd, "z");
-			if (gz && gz->type == J_NUM) {
-				snprintf(gbuf, sizeof(gbuf), "%g,%g,%g", gx, gy, gz->u.n);
+			stl_json_t *gz = stl_json_obj_get(cgd, "z");
+			if (gz && (gz->type == STL_JSON_INT || gz->type == STL_JSON_DOUBLE)) {
+				snprintf(gbuf, sizeof(gbuf), "%g,%g,%g", gx, gy, stl_json_get_double(gz));
 			} else {
 				snprintf(gbuf, sizeof(gbuf), "%g,%g", gx, gy);
 			}
@@ -757,7 +497,7 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 	}
 
 	/* Episode */
-	if (ep && ep->type == J_OBJ) {
+	if (ep && ep->type == STL_JSON_OBJECT) {
 		const char *ep_req = json_find_str(ep, "request");
 		if (!ep_req) ep_req = json_find_str(ep, "q");
 		ADD_FIELD_STR("ep_req", ep_req);
@@ -770,38 +510,39 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 		if (!ep_out) ep_out = json_find_str(ep, "o");
 		ADD_FIELD_STR("ep_out", ep_out);
 
-		jval_t *finds = json_find(ep, "findings");
-		if (!finds) finds = json_find(ep, "f");
+		stl_json_t *finds = stl_json_obj_get(ep, "findings");
+		if (!finds) finds = stl_json_obj_get(ep, "f");
 		ADD_FIELD_ARR("ep_find", finds);
 
-		jval_t *unres = json_find(ep, "unresolved");
-		if (!unres) unres = json_find(ep, "u");
+		stl_json_t *unres = stl_json_obj_get(ep, "unresolved");
+		if (!unres) unres = stl_json_obj_get(ep, "u");
 		ADD_FIELD_ARR("ep_unres", unres);
 
-		jval_t *diffs = json_find(ep, "diffs");
-		if (!diffs) diffs = json_find(ep, "d");
+		stl_json_t *diffs = stl_json_obj_get(ep, "diffs");
+		if (!diffs) diffs = stl_json_obj_get(ep, "d");
 		ADD_FIELD_ARR("ep_diff", diffs);
 
-		jval_t *steps = json_find(ep, "steps");
-		if (!steps) steps = json_find(ep, "st");
+		stl_json_t *steps = stl_json_obj_get(ep, "steps");
+		if (!steps) steps = stl_json_obj_get(ep, "st");
 		ADD_FIELD_ARR("ep_step", steps);
 
-		jval_t *obs = json_find(ep, "observations");
-		if (!obs) obs = json_find(ep, "ob");
+		stl_json_t *obs = stl_json_obj_get(ep, "observations");
+		if (!obs) obs = stl_json_obj_get(ep, "ob");
 		ADD_FIELD_ARR("ep_obs", obs);
 
-		jval_t *eids = json_find(ep, "eventIds");
-		if (!eids) eids = json_find(ep, "ei");
+		stl_json_t *eids = stl_json_obj_get(ep, "eventIds");
+		if (!eids) eids = stl_json_obj_get(ep, "ei");
 		ADD_FIELD_ARR("ep_eid", eids);
 
 		/* Approaches */
-		jval_t *apps = json_find(ep, "approaches");
-		if (!apps) apps = json_find(ep, "a");
-		if (apps && apps->type == J_ARR && apps->u.arr.count > 0 && field_count < 64) {
+		stl_json_t *apps = stl_json_obj_get(ep, "approaches");
+		if (!apps) apps = stl_json_obj_get(ep, "a");
+		if (apps && apps->type == STL_JSON_ARRAY && stl_json_arr_len(apps) > 0 && field_count < 64) {
 			strbuf_t sb; strbuf_init(&sb);
-			for (size_t ai = 0; ai < apps->u.arr.count; ai++) {
-				jval_t *item = apps->u.arr.items[ai];
-				if (item->type == J_OBJ) {
+			size_t an = stl_json_arr_len(apps);
+			for (size_t ai = 0; ai < an; ai++) {
+				stl_json_t *item = stl_json_arr_get(apps, ai);
+				if (item && item->type == STL_JSON_OBJECT) {
 					const char *outc = json_find_str(item, "outcome");
 					if (!outc) outc = json_find_str(item, "o");
 					const char *appr = json_find_str(item, "approach");
@@ -949,11 +690,17 @@ int corm_htok_pack(const char *json_str, size_t json_len, uint8_t **out_bytes, s
 		free(fields[i].data);
 	}
 	free(ev_arr);
-	jval_free(root);
+	stl_json_free(root);
 
 	*out_bytes = out.data;
 	*out_len = out.len;
 	return 0;
+}
+
+static corm_htok_tok_decoder_fn g_htok_tok_decoder = NULL;
+
+void corm_htok_set_tok_decoder(corm_htok_tok_decoder_fn fn) {
+	g_htok_tok_decoder = fn;
 }
 
 /* --- corm_htok_unpack Implementation --- */
@@ -1067,17 +814,32 @@ int corm_htok_unpack(const uint8_t *bytes, size_t len, char **out_json, size_t *
 
 		uint64_t dlen = 0;
 		size_t dnr = htok_leb128_read(bytes + offset, len - offset, &dlen);
-		if (!dnr || offset + dnr + dlen > len + 1) break;
+		if (!dnr || dnr > len - offset || dlen > (uint64_t)(len - offset - dnr)) break;
 		offset += dnr;
 
 		if (parsed_fields < 64) {
 			fields[parsed_fields].name = strdup(name_buf);
 			fields[parsed_fields].type_tag = type_tag;
 			fields[parsed_fields].len = (size_t)dlen;
-			fields[parsed_fields].data = malloc((size_t)dlen + 1);
-			if (fields[parsed_fields].data) {
-				memcpy(fields[parsed_fields].data, bytes + offset, (size_t)dlen);
-				fields[parsed_fields].data[dlen] = '\0';
+			if (type_tag == CORM_HTOK_TYPE_TOKENS && g_htok_tok_decoder) {
+				char *decoded = g_htok_tok_decoder(bytes + offset, (size_t)dlen);
+				if (decoded) {
+					fields[parsed_fields].data = (uint8_t *)decoded;
+					fields[parsed_fields].len = strlen(decoded);
+					fields[parsed_fields].type_tag = CORM_HTOK_TYPE_UTF8;
+				} else {
+					fields[parsed_fields].data = malloc((size_t)dlen + 1);
+					if (fields[parsed_fields].data) {
+						memcpy(fields[parsed_fields].data, bytes + offset, (size_t)dlen);
+						fields[parsed_fields].data[dlen] = '\0';
+					}
+				}
+			} else {
+				fields[parsed_fields].data = malloc((size_t)dlen + 1);
+				if (fields[parsed_fields].data) {
+					memcpy(fields[parsed_fields].data, bytes + offset, (size_t)dlen);
+					fields[parsed_fields].data[dlen] = '\0';
+				}
 			}
 			parsed_fields++;
 		}
@@ -1085,14 +847,12 @@ int corm_htok_unpack(const uint8_t *bytes, size_t len, char **out_json, size_t *
 	}
 
 	/* Build Output JSON */
-	strbuf_t sb;
-	strbuf_init(&sb);
-	strbuf_puts(&sb, "{\"level\":");
-	strbuf_put_json_str(&sb, level);
-	strbuf_puts(&sb, ",\"type\":");
-	strbuf_put_json_str(&sb, type);
-	strbuf_puts(&sb, ",\"lifecycle\":");
-	strbuf_put_json_str(&sb, lifecycle);
+	stl_json_buf_t jb;
+	stl_json_buf_init(&jb, STL_JSON_PLAIN);
+	stl_json_buf_obj_begin(&jb);
+	stl_json_buf_kv_str(&jb, "level", level);
+	stl_json_buf_kv_str(&jb, "type", type);
+	stl_json_buf_kv_str(&jb, "lifecycle", lifecycle);
 
 	/* Timestamp */
 	time_t tsec = (time_t)ts;
@@ -1100,62 +860,46 @@ int corm_htok_unpack(const uint8_t *bytes, size_t len, char **out_json, size_t *
 	if (tm_val) {
 		char tbuf[32];
 		strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%SZ", tm_val);
-		strbuf_puts(&sb, ",\"timestamp\":");
-		strbuf_put_json_str(&sb, tbuf);
+		stl_json_buf_kv_str(&jb, "timestamp", tbuf);
 	}
 
-	if (flags & CORM_HTOK_FLAG_HAS_SUPERSEDES) {
-		char nbuf[32];
-		snprintf(nbuf, sizeof(nbuf), ",\"supersedes\":%lu", (unsigned long)supersedes);
-		strbuf_puts(&sb, nbuf);
-	}
+	if (flags & CORM_HTOK_FLAG_HAS_SUPERSEDES)
+		stl_json_buf_kv_int(&jb, "supersedes", (int64_t)supersedes);
 
-	if (flags & CORM_HTOK_FLAG_HAS_SUPERSEDED_BY) {
-		char nbuf[32];
-		snprintf(nbuf, sizeof(nbuf), ",\"supersededBy\":%lu", (unsigned long)supersededBy);
-		strbuf_puts(&sb, nbuf);
-	}
+	if (flags & CORM_HTOK_FLAG_HAS_SUPERSEDED_BY)
+		stl_json_buf_kv_int(&jb, "supersededBy", (int64_t)supersededBy);
 
 	if (evid_count > 0 && evidence) {
-		strbuf_puts(&sb, ",\"evidence\":[");
-		for (size_t i = 0; i < evid_count; i++) {
-			char nbuf[32];
-			snprintf(nbuf, sizeof(nbuf), "%s%lu", (i > 0) ? "," : "", (unsigned long)evidence[i]);
-			strbuf_puts(&sb, nbuf);
-		}
-		strbuf_puts(&sb, "]");
+		stl_json_buf_key(&jb, "evidence");
+		stl_json_buf_arr_begin(&jb);
+		for (size_t i = 0; i < evid_count; i++)
+			stl_json_buf_int(&jb, (int64_t)evidence[i]);
+		stl_json_buf_arr_end(&jb);
 	}
 
 	field_entry_t *f_text = get_field(fields, parsed_fields, "text");
-	if (f_text && f_text->data) {
-		strbuf_puts(&sb, ",\"summary\":");
-		strbuf_put_json_str(&sb, (const char *)f_text->data);
-	}
+	if (f_text && f_text->data)
+		stl_json_buf_kv_str(&jb, "summary", (const char *)f_text->data);
 
 	field_entry_t *f_stand = get_field(fields, parsed_fields, "standing");
-	if ((flags & CORM_HTOK_FLAG_IS_ANCHOR) || (f_stand && f_stand->data && f_stand->data[0] == '1')) {
-		strbuf_puts(&sb, ",\"standing\":true");
-	}
+	if ((flags & CORM_HTOK_FLAG_IS_ANCHOR) || (f_stand && f_stand->data && f_stand->data[0] == '1'))
+		stl_json_buf_kv_bool(&jb, "standing", true);
 
 	field_entry_t *f_tags = get_field(fields, parsed_fields, "tags");
 	if (f_tags && f_tags->data) {
-		strbuf_puts(&sb, ",\"tags\":[");
+		stl_json_buf_key(&jb, "tags");
+		stl_json_buf_arr_begin(&jb);
 		char *tcopy = strdup((const char *)f_tags->data);
 		if (tcopy) {
 			char *saveptr = NULL;
 			char *tok = strtok_r(tcopy, "\n", &saveptr);
-			int first = 1;
 			while (tok) {
-				if (*tok) {
-					if (!first) strbuf_puts(&sb, ",");
-					strbuf_put_json_str(&sb, tok);
-					first = 0;
-				}
+				if (*tok) stl_json_buf_str(&jb, tok);
 				tok = strtok_r(NULL, "\n", &saveptr);
 			}
 			free(tcopy);
 		}
-		strbuf_puts(&sb, "]");
+		stl_json_buf_arr_end(&jb);
 	}
 
 	/* Context Object */
@@ -1167,52 +911,31 @@ int corm_htok_unpack(const uint8_t *bytes, size_t len, char **out_json, size_t *
 	field_entry_t *f_grid = get_field(fields, parsed_fields, "ctx_grid");
 
 	if (f_proj || f_sub || f_mod || f_path || f_subj || f_grid) {
-		strbuf_puts(&sb, ",\"context\":{");
-		int cfirst = 1;
-		if (f_proj && f_proj->data) {
-			strbuf_puts(&sb, "\"project\":");
-			strbuf_put_json_str(&sb, (const char *)f_proj->data);
-			cfirst = 0;
-		}
-		if (f_sub && f_sub->data) {
-			if (!cfirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"subsystem\":");
-			strbuf_put_json_str(&sb, (const char *)f_sub->data);
-			cfirst = 0;
-		}
-		if (f_mod && f_mod->data) {
-			if (!cfirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"module\":");
-			strbuf_put_json_str(&sb, (const char *)f_mod->data);
-			cfirst = 0;
-		}
-		if (f_path && f_path->data) {
-			if (!cfirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"path\":");
-			strbuf_put_json_str(&sb, (const char *)f_path->data);
-			cfirst = 0;
-		}
-		if (f_subj && f_subj->data) {
-			if (!cfirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"subject\":");
-			strbuf_put_json_str(&sb, (const char *)f_subj->data);
-			cfirst = 0;
-		}
+		stl_json_buf_key(&jb, "context");
+		stl_json_buf_obj_begin(&jb);
+		if (f_proj && f_proj->data)
+			stl_json_buf_kv_str(&jb, "project", (const char *)f_proj->data);
+		if (f_sub && f_sub->data)
+			stl_json_buf_kv_str(&jb, "subsystem", (const char *)f_sub->data);
+		if (f_mod && f_mod->data)
+			stl_json_buf_kv_str(&jb, "module", (const char *)f_mod->data);
+		if (f_path && f_path->data)
+			stl_json_buf_kv_str(&jb, "path", (const char *)f_path->data);
+		if (f_subj && f_subj->data)
+			stl_json_buf_kv_str(&jb, "subject", (const char *)f_subj->data);
 		if (f_grid && f_grid->data) {
-			if (!cfirst) strbuf_puts(&sb, ",");
 			double gx = 0, gy = 0, gz = 0;
 			int gn = sscanf((const char *)f_grid->data, "%lf,%lf,%lf", &gx, &gy, &gz);
-			if (gn == 3) {
-				char gbuf[64];
-				snprintf(gbuf, sizeof(gbuf), "\"grid\":{\"x\":%g,\"y\":%g,\"z\":%g}", gx, gy, gz);
-				strbuf_puts(&sb, gbuf);
-			} else if (gn >= 2) {
-				char gbuf[64];
-				snprintf(gbuf, sizeof(gbuf), "\"grid\":{\"x\":%g,\"y\":%g}", gx, gy);
-				strbuf_puts(&sb, gbuf);
+			if (gn >= 2) {
+				stl_json_buf_key(&jb, "grid");
+				stl_json_buf_obj_begin(&jb);
+				stl_json_buf_kv_double(&jb, "x", gx);
+				stl_json_buf_kv_double(&jb, "y", gy);
+				if (gn == 3) stl_json_buf_kv_double(&jb, "z", gz);
+				stl_json_buf_obj_end(&jb);
 			}
 		}
-		strbuf_puts(&sb, "}");
+		stl_json_buf_obj_end(&jb);
 	}
 
 	/* Episode Object */
@@ -1229,75 +952,51 @@ int corm_htok_unpack(const uint8_t *bytes, size_t len, char **out_json, size_t *
 	field_entry_t *f_tid = get_field(fields, parsed_fields, "ep_tid");
 
 	if (f_prob || f_req || f_out || f_find || f_diff || f_app || f_sid || f_sfl || f_lid || f_rid || f_tid) {
-		strbuf_puts(&sb, ",\"episode\":{");
-		int efirst = 1;
-		if (f_prob && f_prob->data) {
-			strbuf_puts(&sb, "\"problem\":");
-			strbuf_put_json_str(&sb, (const char *)f_prob->data);
-			efirst = 0;
-		}
-		if (f_req && f_req->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"request\":");
-			strbuf_put_json_str(&sb, (const char *)f_req->data);
-			efirst = 0;
-		}
-		if (f_out && f_out->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"outcome\":");
-			strbuf_put_json_str(&sb, (const char *)f_out->data);
-			efirst = 0;
-		}
+		stl_json_buf_key(&jb, "episode");
+		stl_json_buf_obj_begin(&jb);
+		if (f_prob && f_prob->data)
+			stl_json_buf_kv_str(&jb, "problem", (const char *)f_prob->data);
+		if (f_req && f_req->data)
+			stl_json_buf_kv_str(&jb, "request", (const char *)f_req->data);
+		if (f_out && f_out->data)
+			stl_json_buf_kv_str(&jb, "outcome", (const char *)f_out->data);
 		if (f_find && f_find->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"findings\":[");
+			stl_json_buf_key(&jb, "findings");
+			stl_json_buf_arr_begin(&jb);
 			char *copy = strdup((const char *)f_find->data);
 			if (copy) {
 				char *sptr = NULL;
 				char *line = strtok_r(copy, "\n", &sptr);
-				int lfirst = 1;
 				while (line) {
-					if (*line) {
-						if (!lfirst) strbuf_puts(&sb, ",");
-						strbuf_put_json_str(&sb, line);
-						lfirst = 0;
-					}
+					if (*line) stl_json_buf_str(&jb, line);
 					line = strtok_r(NULL, "\n", &sptr);
 				}
 				free(copy);
 			}
-			strbuf_puts(&sb, "]");
-			efirst = 0;
+			stl_json_buf_arr_end(&jb);
 		}
 		if (f_diff && f_diff->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"diffs\":[");
+			stl_json_buf_key(&jb, "diffs");
+			stl_json_buf_arr_begin(&jb);
 			char *copy = strdup((const char *)f_diff->data);
 			if (copy) {
 				char *sptr = NULL;
 				char *line = strtok_r(copy, "\n", &sptr);
-				int lfirst = 1;
 				while (line) {
-					if (*line) {
-						if (!lfirst) strbuf_puts(&sb, ",");
-						strbuf_put_json_str(&sb, line);
-						lfirst = 0;
-					}
+					if (*line) stl_json_buf_str(&jb, line);
 					line = strtok_r(NULL, "\n", &sptr);
 				}
 				free(copy);
 			}
-			strbuf_puts(&sb, "]");
-			efirst = 0;
+			stl_json_buf_arr_end(&jb);
 		}
 		if (f_app && f_app->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"approaches\":[");
+			stl_json_buf_key(&jb, "approaches");
+			stl_json_buf_arr_begin(&jb);
 			char *copy = strdup((const char *)f_app->data);
 			if (copy) {
 				char *sptr = NULL;
 				char *line = strtok_r(copy, "\n", &sptr);
-				int afirst = 1;
 				while (line) {
 					char *tab1 = strchr(line, '\t');
 					if (tab1) {
@@ -1310,63 +1009,39 @@ int corm_htok_unpack(const uint8_t *bytes, size_t len, char **out_json, size_t *
 							*tab2 = '\0';
 							reas = tab2 + 1;
 						}
-						if (!afirst) strbuf_puts(&sb, ",");
-						strbuf_puts(&sb, "{\"outcome\":");
-						strbuf_put_json_str(&sb, outc);
-						strbuf_puts(&sb, ",\"approach\":");
-						strbuf_put_json_str(&sb, appr);
-						strbuf_puts(&sb, ",\"reason\":");
-						strbuf_put_json_str(&sb, reas);
-						strbuf_puts(&sb, "}");
-						afirst = 0;
+						stl_json_buf_obj_begin(&jb);
+						stl_json_buf_kv_str(&jb, "outcome", outc);
+						stl_json_buf_kv_str(&jb, "approach", appr);
+						stl_json_buf_kv_str(&jb, "reason", reas);
+						stl_json_buf_obj_end(&jb);
 					}
 					line = strtok_r(NULL, "\n", &sptr);
 				}
 				free(copy);
 			}
-			strbuf_puts(&sb, "]");
-			efirst = 0;
+			stl_json_buf_arr_end(&jb);
 		}
 		if (f_sid && f_sid->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"sessionId\":");
 			if (f_sid->type_tag == CORM_HTOK_TYPE_UUID && f_sid->len == 16) {
 				char ustr[37];
 				htok_uuid_to_str(f_sid->data, ustr);
-				strbuf_put_json_str(&sb, ustr);
+				stl_json_buf_kv_str(&jb, "sessionId", ustr);
 			} else {
-				strbuf_put_json_str(&sb, (const char *)f_sid->data);
+				stl_json_buf_kv_str(&jb, "sessionId", (const char *)f_sid->data);
 			}
-			efirst = 0;
 		}
-		if (f_sfl && f_sfl->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"sessionFile\":");
-			strbuf_put_json_str(&sb, (const char *)f_sfl->data);
-			efirst = 0;
-		}
-		if (f_lid && f_lid->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"leafId\":");
-			strbuf_put_json_str(&sb, (const char *)f_lid->data);
-			efirst = 0;
-		}
-		if (f_rid && f_rid->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"runId\":");
-			strbuf_put_json_str(&sb, (const char *)f_rid->data);
-			efirst = 0;
-		}
-		if (f_tid && f_tid->data) {
-			if (!efirst) strbuf_puts(&sb, ",");
-			strbuf_puts(&sb, "\"toolCallId\":");
-			strbuf_put_json_str(&sb, (const char *)f_tid->data);
-			efirst = 0;
-		}
-		strbuf_puts(&sb, "}");
+		if (f_sfl && f_sfl->data)
+			stl_json_buf_kv_str(&jb, "sessionFile", (const char *)f_sfl->data);
+		if (f_lid && f_lid->data)
+			stl_json_buf_kv_str(&jb, "leafId", (const char *)f_lid->data);
+		if (f_rid && f_rid->data)
+			stl_json_buf_kv_str(&jb, "runId", (const char *)f_rid->data);
+		if (f_tid && f_tid->data)
+			stl_json_buf_kv_str(&jb, "toolCallId", (const char *)f_tid->data);
+		stl_json_buf_obj_end(&jb);
 	}
 
-	strbuf_puts(&sb, "}");
+	stl_json_buf_obj_end(&jb);
 
 	/* Cleanup */
 	for (size_t i = 0; i < parsed_fields; i++) {
@@ -1375,7 +1050,11 @@ int corm_htok_unpack(const uint8_t *bytes, size_t len, char **out_json, size_t *
 	}
 	free(evidence);
 
-	*out_json = sb.data;
-	*out_json_len = sb.len;
+	if (jb.err) {
+		stl_json_buf_free(&jb);
+		return -11;
+	}
+	*out_json_len = jb.len;
+	*out_json = stl_json_buf_take(&jb);
 	return 0;
 }

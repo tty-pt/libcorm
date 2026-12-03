@@ -4,7 +4,7 @@
 
 # libcorm
 
-[![npm](https://img.shields.io/badge/npm-@ttypt/corm-CB3837?logo=npm)](npm/README.md)
+[![npm](https://img.shields.io/badge/npm-@tty--pt/corm-CB3837?logo=npm)](npm/README.md)
 [![C99](https://img.shields.io/badge/C-C99-555?logo=c)](#)
 [![BSD-2-Clause](https://img.shields.io/badge/License-BSD--2--Clause-blue)](#)
 [![In-memory maps](https://img.shields.io/badge/in--memory-maps-16A34A)](#)
@@ -81,7 +81,7 @@ cc player_session.c $(pkg-config --cflags --libs libcorm) -o player_session
 cormd -d -s /var/run/corm.sock
 ```
 
-All `corm` CLI commands automatically lease and route mutations through `cormd` when `.cormd.lock` is held.
+All `corm` CLI commands automatically lease and route mutations through `cormd` when `.cormd.lock` is held. On startup, `cormd` atomically acquires `.mm.lock` (via `libstele`'s fixed-inode `stl_file_lock_*`), acquires `.cormd.lock` (`O_CLOEXEC`), and releases `.mm.lock` before serving requests so concurrent writers never race daemon startup.
 
 ---
 
@@ -143,6 +143,7 @@ void search_players(void) {
 | `corm_assoc` | `void corm_assoc(sec_hd, prim_hd, cb, ud)` | Automatically maintain an inverted secondary index |
 | `corm_iter` | `uint32_t corm_iter(hd, key_ptr, flags)` | Iterate all entries or scan a sorted range |
 | `corm_rec_reg` | `uint32_t corm_rec_reg(name, fields, n)` | Register a structured record schema |
+| `corm_htok_pack` / `corm_htok_unpack` | `int corm_htok_unpack(bytes, len, &json, &n)` | Pack/unpack HTOK v4 binary envelopes via `libstele`'s `<ttypt/stl_json.h>` (with optional `corm_htok_set_tok_decoder()` hook for `CORM_HTOK_TYPE_TOKENS` fields) |
 | `cormr_query_run` | `cormr_rank_t *cormr_query_run(query)` | Execute multi-axis boolean join and rank loop |
 
 👉 *For custom type registration, multi-value keys, ID managers, and the complete 40+ function reference, see [docs/API.md](docs/API.md).*
@@ -152,9 +153,11 @@ void search_players(void) {
 ## 6. Installation & Build
 
 ### Prebuilt Packages
-Prebuilt packages for Linux (APT / Alpine / Arch / Fedora-RHEL), macOS (Homebrew), Windows (winget / MSYS2), and OpenBSD are distributed via [tty.pt packages](https://github.com/tty-pt/ci/blob/main/docs/install.md). Use **libcorm** as the package name.
+Prebuilt packages for Linux (APT / Alpine / Arch / Fedora-RHEL), macOS (Homebrew), Windows (winget / MSYS2), and OpenBSD, and mobile static sysroots for Android (`https://tty.pt/android/` — `arm64-v8a`, `armeabi-v7a`, `x86_64`) and iOS (`https://tty.pt/ios/` — `libcorm.xcframework`) are distributed via [tty.pt packages](https://github.com/tty-pt/ci/blob/main/docs/install.md). Use **libcorm** as the package name.
 
 ### Build from Source
+Building from source requires `libstele` (runtime substrate, `<ttypt/stl_json.h>`, and `ttypt/include.mk` build rules) and `libxxhash`:
+
 ```sh
 make                  # builds lib/libcorm.so, bin/corm, bin/cormd, and test suite
 make test             # run unit, CLI, and recall-kernel tests
@@ -163,12 +166,12 @@ sudo make install     # install headers, daemon, and library to system
 
 ---
 
-## 7. JavaScript & WebAssembly Bindings (@ttypt/corm)
+## 7. JavaScript & WebAssembly Bindings (@tty-pt/corm)
 
 Official Node.js and Browser WebAssembly bindings are colocated in [`npm/`](npm/README.md):
 - **Universal Runtime**: Native Node-API (`.node`) for direct OS `mmap` performance with seamless fallback to precompiled WebAssembly (`dist/corm.wasm`) in browsers and serverless.
 - **Recall Kernel & Set Algebra**: Candidate set algebra (`CandidateSet`), streaming min-heap ranking (`MinHeapRanker`), and multi-axis composable queries.
-- **C Development Headers**: Install via `npm install @ttypt/corm` and consume canonical headers from `node_modules/@ttypt/corm/include`.
+- **C Development Headers**: Install via `npm install @tty-pt/corm` (from npm or `https://tty.pt/npm/`) and consume canonical headers from `node_modules/@tty-pt/corm/include`.
 
 👉 *For complete TypeScript usage, browser WASM guides, and API reference, see [npm/README.md](npm/README.md).*
 

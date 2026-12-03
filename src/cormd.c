@@ -9,7 +9,7 @@
 
 #include <ttypt/corm.h>
 #include <ttypt/idm.h>
-#include <ttypt/qsys.h>
+#include <ttypt/stele.h>
 #include "corm_compat.h"
 
 #include <stdio.h>
@@ -300,10 +300,10 @@ static void
 corm_axes_dlopen_record(const char *path, int quiet)
 {
 	int before = rec_axis_count();
-	void *h = qsys_dlopen(path, 0);
+	void *h = stl_dlopen(path, 0);
 	if (!h) {
 		if (!quiet) {
-			const char *err = qsys_dlerror();
+			const char *err = stl_dlerror();
 			fprintf(stderr, "cormd: %s: %s\n", path, err ? err : "unknown error");
 		}
 		return;
@@ -330,8 +330,8 @@ corm_axes_dlopen_record(const char *path, int quiet)
 
 	/* Cache plugin option functions */
 	if (loaded_plugs_n < CORM_CLI_PLUGIN_CAP) {
-		void *osym = qsys_dlsym(h, "rec_axis_cli_options");
-		void *csym = qsys_dlsym(h, "rec_axis_config_arg");
+		void *osym = stl_dlsym(h, "rec_axis_cli_options");
+		void *csym = stl_dlsym(h, "rec_axis_config_arg");
 		if (osym && csym) {
 			int exists = 0;
 			for (int p = 0; p < loaded_plugs_n; p++) {
@@ -400,7 +400,7 @@ corm_axes_find_lib(const char *name, char *out, size_t cap)
 static void
 corm_axes_sym(void *h, const char *symname, void *fn, size_t fnsz, int *have)
 {
-	void *sym = qsys_dlsym(h, symname);
+	void *sym = stl_dlsym(h, symname);
 	*have = 0;
 	if (!sym)
 		return;
@@ -424,7 +424,7 @@ corm_axes_close(int slot, const char *name)
 	void *h = corm_axes_handle_for_slot(slot);
 	if (h) {
 		/* 1. Try explicit rec_axis_close if plugin provides it */
-		void *sym = qsys_dlsym(h, "rec_axis_close");
+		void *sym = stl_dlsym(h, "rec_axis_close");
 		if (sym) {
 			void (*close_fn)(void *);
 			memcpy(&close_fn, &sym, sizeof(close_fn));
@@ -435,7 +435,7 @@ corm_axes_close(int slot, const char *name)
 		/* 2. Try <name>_close if plugin exports it (e.g. lemma_close, joint_close, sepal_close) */
 		char cname[128];
 		snprintf(cname, sizeof(cname), "%s_close", name);
-		sym = qsys_dlsym(h, cname);
+		sym = stl_dlsym(h, cname);
 		if (sym) {
 			if (!strcmp(name, "joint")) {
 				void (*jclose)(unsigned);
@@ -459,7 +459,7 @@ corm_axes_bind(int slot, const char *name)
 	void *h = NULL;
 	char path[BUFSIZ];
 	if (corm_axes_find_lib(name, path, sizeof(path))) {
-		h = qsys_dlopen(path, 0);
+		h = stl_dlopen(path, 0);
 	}
 	if (!h)
 		h = corm_axes_handle_for_slot(slot);
@@ -473,7 +473,7 @@ corm_axes_bind(int slot, const char *name)
 			corm_axis_fx[slot].bound = 0;
 		return -1;
 	}
-	void *sym = qsys_dlsym(h, "rec_axis_open");
+	void *sym = stl_dlsym(h, "rec_axis_open");
 	if (!sym) {
 		fprintf(stderr, "cormd: axis '%s': plugin has no rec_axis_open symbol\n", name);
 		if (slot >= 0 && slot < REC_QUERY_MAX_AXES)
@@ -491,7 +491,7 @@ corm_axes_bind(int slot, const char *name)
 	}
 	rec_axis_set_ctx(slot, ctx);
 
-	void *csym = qsys_dlsym(h, "rec_axis_env_config");
+	void *csym = stl_dlsym(h, "rec_axis_env_config");
 	if (csym) {
 		int (*cfg_fn)(void);
 		memcpy(&cfg_fn, &csym, sizeof(cfg_fn));
@@ -508,8 +508,8 @@ corm_axes_bind(int slot, const char *name)
 	}
 
 	if (loaded_plugs_n < CORM_CLI_PLUGIN_CAP) {
-		void *osym = qsys_dlsym(h, "rec_axis_cli_options");
-		void *cfg_sym = qsys_dlsym(h, "rec_axis_config_arg");
+		void *osym = stl_dlsym(h, "rec_axis_cli_options");
+		void *cfg_sym = stl_dlsym(h, "rec_axis_config_arg");
 		if (osym && cfg_sym) {
 			int exists = 0;
 			for (int p = 0; p < loaded_plugs_n; p++) {
@@ -551,8 +551,8 @@ static void
 corm_axes_setup(void)
 {
 	char sidecar[BUFSIZ + 16];
-	qsys_setenv("CORM_AXIS_PRIMARY", corm_path, 1);
-	qsys_setenv("CORM_AXIS_VTYPE", (metas[prim_hd].types[1] == corm_blob_type()) ? "b" : "s", 1);
+	stl_setenv("CORM_AXIS_PRIMARY", corm_path, 1);
+	stl_setenv("CORM_AXIS_VTYPE", (metas[prim_hd].types[1] == corm_blob_type()) ? "b" : "s", 1);
 
 	snprintf(sidecar, sizeof(sidecar), "%s.roster", corm_path);
 	struct stat st;
@@ -1177,11 +1177,11 @@ reconcile_secondary_indexes(char *err_msg, size_t err_sz)
 
 		/* Try explicit reset if plugin exports it */
 		if (h && ctx) {
-			void *rsym = qsys_dlsym(h, "rec_axis_reset");
+			void *rsym = stl_dlsym(h, "rec_axis_reset");
 			if (!rsym) {
 				char rname[128];
 				snprintf(rname, sizeof(rname), "%s_reset", name);
-				rsym = qsys_dlsym(h, rname);
+				rsym = stl_dlsym(h, rname);
 			}
 			if (rsym) {
 				int (*reset_fn)(void *);
@@ -1909,65 +1909,45 @@ main(int argc, char *argv[])
 		snprintf(lock_path, sizeof(lock_path), "%s/.cormd.lock", db_dir);
 	}
 
-	/* Coordinate with .mm.lock: wait if active mutation holds it */
-	char mm_lock_path[BUFSIZ];
-	snprintf(mm_lock_path, sizeof(mm_lock_path), "%s/.mm.lock", db_dir);
-	int held_pid = 0;
-	int contention_timeout = 0;
-	for (int attempts = 0; attempts < 40; attempts++) {
-		struct stat st;
-		if (stat(mm_lock_path, &st) != 0) {
-			contention_timeout = 0;
-			break;
-		}
-		/* Check if file has active pid */
-		FILE *f = fopen(mm_lock_path, "r");
-		if (!f) {
-			contention_timeout = 0;
-			break;
-		}
-		char lbuf[256] = {0};
-		held_pid = 0;
-		if (fgets(lbuf, sizeof(lbuf), f)) {
-			char *pp = strstr(lbuf, "\"pid\":");
-			if (pp)
-				held_pid = atoi(pp + 6);
-			if (held_pid > 0 && corm_pid_alive(held_pid) == 0) {
-				fclose(f);
-				corm_sleep_ms(50); /* 50ms */
-				if (attempts == 39)
-					contention_timeout = 1;
-				continue;
-			}
-		}
-		fclose(f);
-		contention_timeout = 0;
-		break;
-	}
-
-	if (contention_timeout) {
-		fprintf(stderr, "cormd: timeout waiting for .mm.lock held by active pid %d; startup aborted\n", held_pid);
-		return EXIT_FAILURE;
-	}
-
 	/* Ensure parent directory exists for socket and lock */
 	char sock_dir_buf[BUFSIZ];
 	snprintf(sock_dir_buf, sizeof(sock_dir_buf), "%s", socket_path);
 	corm_mkdir(dirname(sock_dir_buf));
 	corm_mkdir(db_dir);
 
+	/* Coordinate with .mm.lock via kernel flock: acquire .mm.lock, claim .cormd.lock,
+	 * then immediately release .mm.lock so active standalone writers finish cleanly
+	 * with zero startup TOCTOU window and zero stale-lock wedges on crashes. */
+	char mm_lock_path[BUFSIZ];
+	snprintf(mm_lock_path, sizeof(mm_lock_path), "%s/.mm.lock", db_dir);
+	stl_file_lock_t mm_lock = STL_FILE_LOCK_INIT;
+	int mm_rc = stl_file_lock_acquire(mm_lock_path, 2000, &mm_lock);
+	if (mm_rc != 0) {
+		fprintf(stderr, "cormd: %s on %s; startup aborted\n",
+				mm_rc > 0 ? "timeout waiting for .mm.lock contention" : strerror(errno),
+				mm_lock_path);
+		return EXIT_FAILURE;
+	}
+
 	/* 1. Acquire exclusive lifetime non-blocking flock on .cormd.lock */
-	lock_fd = open(lock_path, O_RDWR | O_CREAT, 0644);
+	int lock_flags = O_RDWR | O_CREAT;
+#ifdef O_CLOEXEC
+	lock_flags |= O_CLOEXEC;
+#endif
+	lock_fd = open(lock_path, lock_flags, 0644);
 	if (lock_fd < 0) {
 		fprintf(stderr, "cormd: open %s failed: %s\n", lock_path, strerror(errno));
+		stl_file_lock_release(&mm_lock);
 		return EXIT_FAILURE;
 	}
 	if (corm_flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
 		fprintf(stderr, "cormd: database leased by another daemon instance (%s): %s\n",
 				lock_path, strerror(errno));
 		close(lock_fd);
+		stl_file_lock_release(&mm_lock);
 		return EXIT_FAILURE;
 	}
+	stl_file_lock_release(&mm_lock);
 	if (corm_ftruncate(lock_fd, 0) == 0) {
 		char sock_abs[BUFSIZ * 2];
 		if (socket_path[0] == '/') {
