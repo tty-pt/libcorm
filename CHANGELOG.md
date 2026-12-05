@@ -1,3 +1,8 @@
+## [2.5.4] - 2026-12-05
+
+### Changed
+- feat(win64): add stdio file load/save path and CORM_NO_CTOR guard for Win32
+
 ## [2.5.3] - 2026-12-02
 
 - **Atomic `cormd` Startup Handoff & Fixed-Inode Lock Discipline (`src/cormd.c`, `src/corm.c`)**:
