@@ -14,10 +14,12 @@
 #include <xxhash.h>
 #include <ttypt/stele.h>
 #include <limits.h>
+#ifndef _WIN32
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#endif
 #include <errno.h>
 
 /* MACROS, STRUCTS, ENUMS AND GLOBALS {{{ */
@@ -1003,6 +1005,14 @@ s_measure(const void *key)
 }
 
 static void file_close(corm_file_t *file) {
+#ifdef _WIN32
+  if (file->mmaped) {
+    free(file->mmaped);
+    file->mmaped = 0;
+  }
+  file->size = 0;
+  file->fd = -1;
+#else
   if (file->mmaped && file->size > 0) {
     CBUG(munmap(file->mmaped, file->size) == -1, "munmap failed");
     file->mmaped = 0;
@@ -1012,10 +1022,14 @@ static void file_close(corm_file_t *file) {
   if (file->fd >= 0)
     close(file->fd);
   file->fd = -1;
+#endif
 }
 
+#ifndef CORM_NO_CTOR
 __attribute__((destructor))
-  static void corm_destruct(void) {
+static
+#endif
+void corm_static_fini(void) {
     corm_save();
 
     uint32_t cur = corm_iter(corm_files_hd, NULL, 0);
@@ -1037,8 +1051,11 @@ __attribute__((destructor))
 
 static int corm_initialized = 0;
 
+#ifndef CORM_NO_CTOR
 __attribute__((constructor))
-  static void
+static
+#endif
+void
 corm_init(void)
 {
   if (corm_initialized)
@@ -2860,12 +2877,47 @@ corm_load_file(char *filename, uint32_t dbid, uint32_t hd)
     return;
 
   int was_dirty = file->dirty;
+#ifndef _WIN32
   struct stat sb;
+#endif
   char *mm;
 
   if (file->mmaped)
     goto skip_open;
 
+#ifdef _WIN32
+  {
+    FILE *fp = fopen(filename, "rb");
+    if (!fp) {
+      if (errno == ENOENT)
+        file->dirty = 1;
+      return;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+      fclose(fp);
+      return;
+    }
+    long sz = ftell(fp);
+    if (sz <= 0) {
+      fclose(fp);
+      return;
+    }
+    rewind(fp);
+    file->mmaped = (char *)malloc((size_t)sz);
+    if (!file->mmaped) {
+      fclose(fp);
+      return;
+    }
+    size_t nr = fread(file->mmaped, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (nr != (size_t)sz) {
+      free(file->mmaped);
+      file->mmaped = 0;
+      return;
+    }
+    file->size = (size_t)sz;
+  }
+#else
   file->fd = open(filename, O_RDONLY);
   if (file->fd < 0) {
     if (errno == ENOENT)
@@ -2890,6 +2942,7 @@ corm_load_file(char *filename, uint32_t dbid, uint32_t hd)
     file->fd = -1;
     return;
   }
+#endif
 
 skip_open:
   mm = file->mmaped;
@@ -3000,6 +3053,56 @@ corm_save_file(char *filename)
     return;
   }
 
+#ifdef _WIN32
+  {
+    static uint32_t save_seq = 0;
+    char *buf = (char *)malloc(file->size);
+    if (!buf)
+      return;
+    char *mm = buf;
+    uint32_t hd;
+    idsi_t *idsi = ids_iter(&file->ids);
+    while (ids_next(&hd, &idsi)) {
+      if (!mdbs[hd])
+        continue;
+      size_t size_written = _corm_save(mm, hd);
+      mm += size_written;
+    }
+    size_t fn_len = strlen(filename);
+    char *tmpname = (char *)malloc(fn_len + 32);
+    FILE *fp = NULL;
+    int use_tmp = 0;
+    if (tmpname) {
+      snprintf(tmpname, fn_len + 32, "%s.tmp.%u", filename, ++save_seq);
+      fp = fopen(tmpname, "wb");
+      if (fp)
+        use_tmp = 1;
+    }
+    if (!fp) {
+      free(tmpname);
+      tmpname = NULL;
+      fp = fopen(filename, "wb");
+    }
+    if (fp) {
+      size_t nw = fwrite(buf, 1, file->size, fp);
+      fclose(fp);
+      if (use_tmp && tmpname) {
+        if (nw == file->size) {
+          remove(filename);
+          if (rename(tmpname, filename) != 0)
+            remove(tmpname);
+        } else {
+          remove(tmpname);
+        }
+      }
+    }
+    free(tmpname);
+    free(buf);
+    file->size = 0;
+    file->dirty = 0;
+    return;
+  }
+#else
   static uint32_t save_seq = 0;
   size_t fn_len = strlen(filename);
   char *tmpname = malloc(fn_len + 64);
@@ -3052,6 +3155,7 @@ corm_save_file(char *filename)
     free(tmpname);
   }
   file->dirty = 0;
+#endif
 }
 
   void /* API */
